@@ -4,92 +4,79 @@ import { encodeEntities } from './util.js';
 
 // // Inlined as written: no optional chaining or logical assignment
 // ((d) => {
-// 	// only the first copy of this script runs
-// 	if (customElements.get("preact-island")) {
-// 		return;
-// 	}
 // 	let s,
 // 		e,
 // 		// markers by their data
 // 		markers = new Map(),
-// 		// one iterator over the document's comments, resumed on each patch. A
-// 		// chunk's comments are indexed while still in its island, and moving
-// 		// them keeps the same nodes
+// 		// one iterator over the document's comments, resumed on each call
 // 		comments = d.createNodeIterator(d, 128),
-// 		// index the comments parsed since the last call
-// 		scan = (n) => {
-// 			while ((n = comments.nextNode())) {
+// 		// index the comments that the iterator or walker `w` yields, until `end`
+// 		scan = (w, end, n) => {
+// 			while ((n = w.nextNode()) && n != end) {
 // 				markers.set(n.data, n);
 // 			}
-// 		},
-// 		// Move an island's content into the range of its boundary, then drop the
-// 		// island and the empty comment `x` that ended it
-// 		patch = (c, x, id, n) => {
-// 			id = c.dataset.target;
-// 			// index the markers parsed since the last patch
-// 			scan();
-// 			s = markers.get("$s?" + id);
-// 			e = markers.get("/$s?" + id);
-// 			// skip a range that is out of the document (the closer must be a sibling)
-// 			for (n = e && s; n && n != e; n = n.nextSibling);
-// 			if (n) {
-// 				if (s.data == "$s?" + id) {
-// 					// "$s!": the client renders this boundary
-// 					if ("x" in c.dataset) {
-// 						s.data = "$s!";
-// 					} else {
+// 		};
+// 	// each chunk is <template for="id">..</template><script data-p="id">$PRS()</script>:
+// 	// the same script text everywhere, so one CSP hash covers it. Native DPU
+// 	// streams the template into the range, otherwise $PRS patches it. data-x
+// 	// without a template hands the range to the client.
+// 	window.$PRS = (c = d.currentScript, id = c.dataset.p) => {
+// 		// by its id: something else (a browser extension) may have put a node
+// 		// between the template and this script
+// 		let t = d.querySelector('template[for="' + id + '"]'),
+// 			n;
+// 		// index the markers parsed since the last call
+// 		scan(comments);
+// 		s = markers.get("$s?" + id);
+// 		// find the closer by id: the streamed content can hold unclosed ranges
+// 		e = markers.get("/$s?" + id);
+// 		// skip a range that is out of the document (the closer must be a sibling)
+// 		for (n = e && s; n && n != e; n = n.nextSibling);
+// 		if (n) {
+// 			if (s.data == "$s?" + id) {
+// 				n = s.nextSibling;
+// 				// "$s!" when the server asks for it (data-x), or when the template
+// 				// was lost and the range still opens with <?start>
+// 				if ("x" in c.dataset || (!t && (n.nodeType == 7 || /^[?]start/.test(n.data)))) {
+// 					s.data = "$s!";
+// 				} else {
+// 					// a template that is still there was not patched in by the browser
+// 					if (t) {
 // 						while ((n = s.nextSibling) != e) {
 // 							n.remove();
 // 						}
-// 						// svg and math content comes wrapped in an element of its namespace
-// 						// (data-s), so the parser gave it the right one
-// 						if ("s" in c.dataset) {
-// 							(n = c.firstChild).replaceWith(...n.childNodes);
-// 						}
-// 						while ((n = c.firstChild)) {
-// 							e.before(n);
-// 						}
-// 						// "$s=": the content is all there, hydration can take it
-// 						s.data = "$s=";
+// 						e.before(t.content);
 // 					}
-// 					// a boundary that is waiting to hydrate this range left a callback
-// 					if (s.__w) {
-// 						s.__w();
+// 					// svg and math content comes wrapped in an element of its namespace
+// 					// (data-s), so the parser gave it the right one
+// 					if ("s" in c.dataset) {
+// 						(n = s.nextElementSibling).replaceWith(...n.childNodes);
 // 					}
+// 					// index the nested markers that arrived with the content (a TreeWalker
+// 					// isn't tracked by the document like a NodeIterator)
+// 					n = d.createTreeWalker(d, 128);
+// 					n.currentNode = s;
+// 					scan(n, e);
+// 					// "$s=": the content is all there, hydration can take it
+// 					s.data = "$s=";
+// 				}
+// 				// a boundary that is waiting to hydrate this range left a callback
+// 				if (s.__w) {
+// 					s.__w();
 // 				}
 // 			}
-// 			x.remove();
-// 			c.remove();
-// 		};
-// 	// when the response ends, drop the islands that were cut off. Hydration
-// 	// renders their ranges on the client
-// 	d.addEventListener("DOMContentLoaded", () => {
-// 		d.querySelectorAll("preact-island").forEach((c) => c.remove());
-// 	});
-// 	// each chunk is <preact-island hidden data-target="id">..</preact-island><!---->:
-// 	// the island is complete once that comment follows it (nodes that something
-// 	// else, such as a browser extension, adds in between don't count)
-// 	customElements.define(
-// 		"preact-island",
-// 		class extends HTMLElement {
-// 			connectedCallback() {
-// 				let c = this,
-// 					o = new MutationObserver((n) => {
-// 						for (n = c; (n = n.nextSibling) && (n.nodeType != 8 || n.data); );
-// 						if (n) {
-// 							o.disconnect();
-// 							patch(c, n);
-// 						}
-// 					});
-// 				o.observe(c.parentNode, { childList: true });
-// 			}
 // 		}
-// 	);
+// 		// drop the template even when there was nothing to patch
+// 		if (t) {
+// 			t.remove();
+// 		}
+// 		c.remove();
+// 	};
 // })(document);
 
 // To modify the INIT_SCRIPT, uncomment the above code, modify it, and minify it
 // (`esbuild --minify --target=es2017` or https://try.terser.org/).
-const INIT_SCRIPT = `(r=>{if(customElements.get("preact-island"))return;let s,i,o=new Map,d=r.createNodeIterator(r,128),c=e=>{for(;e=d.nextNode();)o.set(e.data,e)},n=(e,l,t,a)=>{for(t=e.dataset.target,c(),s=o.get("$s?"+t),i=o.get("/$s?"+t),a=i&&s;a&&a!=i;a=a.nextSibling);if(a&&s.data=="$s?"+t){if("x"in e.dataset)s.data="$s!";else{for(;(a=s.nextSibling)!=i;)a.remove();for(("s"in e.dataset)&&(a=e.firstChild).replaceWith(...a.childNodes);a=e.firstChild;)i.before(a);s.data="$s="}s.__w&&s.__w()}l.remove(),e.remove()};r.addEventListener("DOMContentLoaded",()=>{r.querySelectorAll("preact-island").forEach(e=>e.remove())}),customElements.define("preact-island",class extends HTMLElement{connectedCallback(){let e=this,l=new MutationObserver(t=>{for(t=e;(t=t.nextSibling)&&(t.nodeType!=8||t.data););t&&(l.disconnect(),n(e,t))});l.observe(e.parentNode,{childList:!0})}})})(document);`;
+const INIT_SCRIPT = `(r=>{let t,i,o=new Map,f=r.createNodeIterator(r,128),l=(n,s,a)=>{for(;(a=n.nextNode())&&a!=s;)o.set(a.data,a)};window.$PRS=(n=r.currentScript,s=n.dataset.p)=>{let a=r.querySelector('template[for="'+s+'"]'),e;for(l(f),t=o.get("$s?"+s),i=o.get("/$s?"+s),e=i&&t;e&&e!=i;e=e.nextSibling);if(e&&t.data=="$s?"+s){if(e=t.nextSibling,"x"in n.dataset||!a&&(e.nodeType==7||/^[?]start/.test(e.data)))t.data="$s!";else{if(a){for(;(e=t.nextSibling)!=i;)e.remove();i.before(a.content)}"s"in n.dataset&&(e=t.nextElementSibling).replaceWith(...e.childNodes),e=r.createTreeWalker(r,128),e.currentNode=t,l(e,i),t.data="$s="}t.__w&&t.__w()}a&&a.remove(),n.remove()}})(document);`;
 
 /**
  * @param {string} nonce
@@ -100,23 +87,25 @@ export function createInitScript(nonce) {
 }
 
 /**
- * The island moves this into the `$s?id` range once the comment after it arrives.
- * Content for an svg or math parent is wrapped in that element, so the parser
- * gives it that namespace.
+ * The browser streams the template into the `<?start name="id">` range, and
+ * the script tells hydration it is there. Content for an svg or math parent is
+ * wrapped in that element, so the parser gives it that namespace.
  * @param {string} id
  * @param {string} content
+ * @param {string} [nonce]
  * @param {string} [ns] `svg` or `math`
  * @returns {string}
  */
-export function createSubtree(id, content, ns) {
-	return `<preact-island hidden data-target="${id}"${ns ? ` data-s><${ns}>${content}</${ns}>` : `>${content}`}</preact-island><!---->`;
+export function createSubtree(id, content, nonce, ns) {
+	return `<template for="${id}">${ns ? `<${ns}>${content}</${ns}>` : content}</template><script data-p="${id}"${ns ? ' data-s' : ''}${nonce ? ` nonce="${encodeEntities(nonce)}"` : ''}>$PRS()</script>`;
 }
 
 /**
  * Leave a boundary whose fallback is in the response to the client.
  * @param {string} id
+ * @param {string} [nonce]
  * @returns {string}
  */
-export function createClientRenderInstruction(id) {
-	return `<preact-island hidden data-target="${id}" data-x></preact-island><!---->`;
+export function createClientRenderInstruction(id, nonce) {
+	return `<script data-p="${id}" data-x${nonce ? ` nonce="${encodeEntities(nonce)}"` : ''}>$PRS()</script>`;
 }

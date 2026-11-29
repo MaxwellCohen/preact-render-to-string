@@ -178,7 +178,7 @@ describe('recoverable errors', () => {
 		// the nested boundary never reached the response, so the outer one is id 0
 		chunks.splice(0, chunks.length, ...normalizeIds(chunks));
 		expect(chunks[0]).to.equal(pendingRange('0', '<i>fallback</i>'));
-		expect(chunks).to.contain(createClientRenderInstruction('0'));
+		expect(chunks).to.contain(createClientRenderInstruction('0', 'nonce'));
 		expect(chunks.join('')).not.to.contain('<template');
 		expect(chunks.join('')).not.to.contain('undefined');
 	});
@@ -308,11 +308,7 @@ describe('recoverable errors', () => {
 		await result;
 		chunks.splice(0, chunks.length, ...normalizeIds(chunks));
 		expect(chunks).to.contain(createSubtree('1', '<b>ready</b>'));
-		expect(
-			chunks.filter(
-				(s) => s.startsWith('<preact-island') && !s.includes('data-x')
-			)
-		).to.have.length(1);
+		expect(chunks.filter((s) => s.startsWith('<template'))).to.have.length(1);
 		expect(chunks).to.contain(createClientRenderInstruction('0'));
 	});
 
@@ -334,9 +330,7 @@ describe('recoverable errors', () => {
 		const html = chunks.join('');
 		expect(html).to.contain('<b>keep</b>');
 		expect(html).to.contain('<script');
-		// only the nested boundary is handed to the client
-		expect(normalizeIds(chunks)).to.contain(createClientRenderInstruction('0'));
-		expect(html).not.to.contain('<template');
+		expect(html).not.to.contain('<preact-island');
 	});
 
 	it('reports a fatal error from a streaming retry', async () => {

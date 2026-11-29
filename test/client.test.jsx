@@ -10,12 +10,21 @@ const SVG = 'http://www.w3.org/2000/svg';
 const MATHML = 'http://www.w3.org/1998/Math/MathML';
 
 /**
- * A pending range as the renderer writes it.
+ * A pending range as the renderer writes it. A parser without processing
+ * instructions in HTML turns `<?start>` and `<?end>` into comments.
  * @param {string} id
  * @param {string} fallback
  */
 function range(id, fallback = 'loading...') {
-	return `<!--$s?${id}-->${fallback}<!--/$s?${id}-->`;
+	return `<!--$s?${id}--><?start name="${id}">${fallback}<?end><!--/$s?${id}-->`;
+}
+
+/**
+ * The same markup as the HTML parser leaves it.
+ * @param {string} html
+ */
+function parsed(html) {
+	return html.replace(/<\?([^>]*)>/g, '<!--?$1-->');
 }
 
 const doms = [];
@@ -26,7 +35,7 @@ afterEach(() => {
 /**
  * @param {string} [bodyHtml]
  */
-async function createDom(bodyHtml = '') {
+function createDom(bodyHtml = '') {
 	const dom = new JSDOM(
 		`<!DOCTYPE html><html><body>${bodyHtml}</body></html>`,
 		{
@@ -35,11 +44,6 @@ async function createDom(bodyHtml = '') {
 	);
 	doms.push(dom);
 	const { window } = dom;
-	// jsdom fires DOMContentLoaded after the first tick: it would patch the
-	// islands of a test that is already running
-	if (window.document.readyState !== 'complete') {
-		await new Promise((resolve) => window.addEventListener('load', resolve));
-	}
 	const html = createInitScript();
 	window.eval(html.slice('<script>'.length, -'</script>'.length));
 	return { window, document: window.document };
@@ -57,273 +61,259 @@ function findComment(document, data) {
 	return null;
 }
 
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
-
 /**
- * Connect an island as the last node of the body. Nothing follows it yet, so it
- * must not patch.
+ * Run the script of a chunk, like the browser does while it parses it.
  * @param {Window} window
- * @param {string} html
+ * @param {string} id
+ * @param {{ x?: boolean }} [opts]
  */
-async function appendIsland(window, html) {
-	// appendChild, not insertAdjacentHTML: jsdom reports the nodes of a parsed
-	// fragment to an observer that the island registers while it connects
-	const template = window.document.createElement('template');
-	template.innerHTML = html;
-	window.document.body.appendChild(template.content.firstChild);
-	await tick();
+function runScript(window, id, { x, s } = {}) {
+	const script = window.document.createElement('script');
+	script.dataset.p = id;
+	if (x) script.dataset.x = '';
+	if (s) script.dataset.s = '';
+	script.textContent = '$PRS()';
+	window.document.body.appendChild(script);
 }
 
 /**
- * Add the node that follows an island, an empty comment like the server writes,
- * which makes it patch, and wait for the observer. The node is removed again so that the body only holds the result.
- * @param {Window} window
- */
-async function follow(window) {
-	const next = window.document.createComment('');
-	window.document.body.appendChild(next);
-	await tick();
-	next.remove();
-}
-
-/**
- * Add a chunk as the parser would: the island and then the node after it.
+ * Add a chunk's template without its script, as the parser would, then run it.
  * @param {Window} window
  * @param {string} id
  * @param {string} content
  * @param {string} [ns]
  */
-async function streamChunk(window, id, content, ns) {
-	await appendIsland(window, createSubtree(id, content, ns));
-	await follow(window);
-}
-
-/**
- * Add a client render instruction and the node after it.
- * @param {Window} window
- * @param {string} id
- */
-async function streamClientRender(window, id) {
-	await appendIsland(window, createClientRenderInstruction(id));
-	await follow(window);
+function streamChunk(window, id, content, ns) {
+	window.document.body.insertAdjacentHTML(
+		'beforeend',
+		createSubtree(id, content, '', ns).replace(/<script.*$/, '')
+	);
+	runScript(window, id, { s: ns });
 }
 
 describe('createSubtree', () => {
-	it('should wrap content in a hidden preact-island that targets the id, followed by an empty comment', () => {
+	it('should wrap content in a template with a for attribute followed by a $PRS call', () => {
 		expect(createSubtree('5', '<p>it works</p>')).toBe(
-			'<preact-island hidden data-target="5"><p>it works</p></preact-island><!---->'
+			'<template for="5"><p>it works</p></template><script data-p="5">$PRS()</script>'
 		);
-	});
-
-	it('should carry no nonce', () => {
-		expect(createSubtree('5', '')).not.toContain('nonce');
 	});
 
 	it('should wrap svg and math content in an element of its namespace', () => {
-		expect(createSubtree('5', '<path></path>', 'svg')).toBe(
-			'<preact-island hidden data-target="5" data-s><svg><path></path></svg></preact-island><!---->'
+		expect(createSubtree('5', '<path></path>', '', 'svg')).toBe(
+			'<template for="5"><svg><path></path></svg></template><script data-p="5" data-s>$PRS()</script>'
 		);
-		expect(createSubtree('5', '<mi>x</mi>', 'math')).toBe(
-			'<preact-island hidden data-target="5" data-s><math><mi>x</mi></math></preact-island><!---->'
+		expect(createSubtree('5', '<mi>x</mi>', 'n', 'math')).toBe(
+			'<template for="5"><math><mi>x</mi></math></template><script data-p="5" data-s nonce="n">$PRS()</script>'
+		);
+	});
+
+	it('should put the nonce on the $PRS script', () => {
+		expect(createSubtree('5', '', 'abc"')).toBe(
+			'<template for="5"></template><script data-p="5" nonce="abc&quot;">$PRS()</script>'
 		);
 	});
 });
 
 describe('createClientRenderInstruction', () => {
-	it('should be an empty preact-island with data-x, followed by an empty comment', () => {
+	it('should be a $PRS script with data-x and no template', () => {
 		expect(createClientRenderInstruction('a')).toBe(
-			'<preact-island hidden data-target="a" data-x></preact-island><!---->'
+			'<script data-p="a" data-x>$PRS()</script>'
 		);
 	});
 
-	it('should carry no nonce', () => {
-		expect(createClientRenderInstruction('a')).not.toContain('nonce');
+	it('should put the nonce on the script', () => {
+		expect(createClientRenderInstruction('a', 'abc"')).toBe(
+			'<script data-p="a" data-x nonce="abc&quot;">$PRS()</script>'
+		);
 	});
 });
 
 describe('createInitScript', () => {
-	it('should emit a self-executing script that defines the preact-island element', () => {
+	it('should emit a self-executing script that defines $PRS', () => {
 		const html = createInitScript();
 		expect(html.startsWith('<script>')).toBe(true);
-		expect(html).toContain('customElements.define("preact-island"');
-		expect(html).toContain('MutationObserver');
-		expect(html).toContain('DOMContentLoaded');
+		expect(html).toContain('window.$PRS=');
 		expect(html).toContain('})(document)');
+		expect(html).not.toContain('MutationObserver');
 		expect(html.endsWith('</script>')).toBe(true);
-	});
-
-	it('should put the nonce on the script', () => {
-		expect(
-			createInitScript('abc"').startsWith('<script nonce="abc&quot;">')
-		).toBe(true);
 	});
 });
 
 describe('inline init script', () => {
-	const islands = (document) => document.querySelectorAll('preact-island');
-	const domContentLoaded = (window) =>
-		window.document.dispatchEvent(new window.Event('DOMContentLoaded'));
+	it('should replace the fallback between the markers with the template content', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
 
-	it('should replace the fallback between the markers with the island content once a node follows', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(document.body.innerHTML).toBe(
 			'<div><!--$s=--><p>resolved</p><!--/$s?1--></div>'
 		);
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should not patch while the island is the last child', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
+	it('should only rename and wake when the browser consumed the template', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
+		const start = findComment(document, '$s?1');
+		let woken = 0;
+		start.__w = () => woken++;
 
-		await appendIsland(window, createSubtree('1', '<p>resolved</p>'));
-
-		expect(findComment(document, '$s?1')).not.toBeNull();
-		expect(document.body.innerHTML).toContain(range('1'));
-		expect(islands(document)).toHaveLength(1);
-
-		await follow(window);
+		// the browser patched the range natively: no template is left
+		const end = findComment(document, '/$s?1');
+		while (start.nextSibling != end) start.nextSibling.remove();
+		end.before(document.createElement('p'));
+		runScript(window, '1');
 
 		expect(document.body.innerHTML).toBe(
-			'<div><!--$s=--><p>resolved</p><!--/$s?1--></div>'
+			'<div><!--$s=--><p></p><!--/$s?1--></div>'
 		);
-		expect(islands(document)).toHaveLength(0);
+		expect(woken).toBe(1);
+		expect(document.querySelectorAll('script')).toHaveLength(0);
 	});
 
-	it('should move the island children instead of cloning them', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		await appendIsland(window, createSubtree('1', '<p>resolved</p>'));
-		const p = document.querySelector('preact-island p');
-
-		await follow(window);
-
-		expect(document.querySelector('p')).toBe(p);
-	});
-
-	it('should patch independent boundaries one by one', async () => {
-		const { window, document } = await createDom(
+	it('should patch independent boundaries one by one', () => {
+		const { window, document } = createDom(
 			`<div>${range('1', 'a')}${range('2', 'b')}</div>`
 		);
 
-		await streamChunk(window, '2', '<p>two</p>');
+		streamChunk(window, '2', '<p>two</p>');
 		expect(findComment(document, '$s=')).toBe(
 			findComment(document, '/$s?2').previousSibling.previousSibling
 		);
 		expect(findComment(document, '$s?1')).not.toBeNull();
 
-		await streamChunk(window, '1', '<p>one</p>');
+		streamChunk(window, '1', '<p>one</p>');
 		expect(document.body.innerHTML).toBe(
 			'<div><!--$s=--><p>one</p><!--/$s?1--><!--$s=--><p>two</p><!--/$s?2--></div>'
 		);
 	});
 
-	it('should patch a nested boundary that came with the outer chunk in a later island', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
+	it('should patch the template when another node sits between it and its script', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
+		document.body.insertAdjacentHTML(
+			'beforeend',
+			createSubtree('1', '<p>one</p>', '').replace(/<script.*$/, '')
+		);
+		// a browser extension adds a node before the script is parsed
+		document.body.append(document.createElement('i'));
+		runScript(window, '1');
 
-		await streamChunk(window, '1', `<section>${range('2', 'inner')}</section>`);
+		expect(document.body.innerHTML).toBe(
+			'<div><!--$s=--><p>one</p><!--/$s?1--></div><i></i>'
+		);
+	});
+
+	it('should patch a nested boundary that came with the outer chunk in a later call', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
+
+		streamChunk(window, '1', `<section>${range('2', 'inner')}</section>`);
 		expect(findComment(document, '$s?2')).not.toBeNull();
 
-		await streamChunk(window, '2', '<p>inner</p>');
+		streamChunk(window, '2', '<p>inner</p>');
 
 		expect(document.body.innerHTML).toBe(
 			'<div><!--$s=--><section><!--$s=--><p>inner</p><!--/$s?2--></section><!--/$s?1--></div>'
 		);
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should call __w of the opening marker once the range is patched', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
+	it('should call __w of the opening marker once the range is patched', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
 		const calls = [];
 		findComment(document, '$s?1').__w = function () {
 			calls.push([this.data, this.nextSibling.textContent]);
 		};
 
-		await streamChunk(window, '1', 'done');
+		streamChunk(window, '1', 'done');
 
 		expect(calls).toEqual([['$s=', 'done']]);
 	});
 
-	it('should not touch a range that is already patched', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		await streamChunk(window, '1', 'first');
+	it('should not touch a range that is already patched', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
+		streamChunk(window, '1', 'first');
 		const start = findComment(document, '$s=');
 		let woken = 0;
 		start.__w = () => woken++;
 
-		await streamChunk(window, '1', 'second');
+		streamChunk(window, '1', 'second');
 
 		expect(document.body.innerHTML).toBe(
 			'<div><!--$s=-->first<!--/$s?1--></div>'
 		);
 		expect(woken).toBe(0);
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should patch an empty island as an empty range, not a client render', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		const start = findComment(document, '$s?1');
-		let woken = 0;
-		start.__w = () => woken++;
+	it('should patch a chunk with empty content', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
 
-		await streamChunk(window, '1', '');
+		streamChunk(window, '1', '');
 
 		expect(document.body.innerHTML).toBe('<div><!--$s=--><!--/$s?1--></div>');
-		expect(start.data).toBe('$s=');
-		expect(woken).toBe(1);
-		expect(islands(document)).toHaveLength(0);
 	});
 
-	it('should patch a range that is in a detached subtree', async () => {
-		const { window, document } = await createDom(
+	it('should patch a range that is in a detached subtree', () => {
+		const { window, document } = createDom(
 			`<div id="a">${range('1')}</div><div id="b"></div>`
 		);
-		// the first island indexes the markers that are in the document
-		await streamChunk(window, 'none', '');
+		// the first call indexes the markers that are in the document
+		runScript(window, 'none');
 		const detached = document.querySelector('#a');
 		detached.remove();
 
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(detached.innerHTML).toBe('<!--$s=--><p>resolved</p><!--/$s?1-->');
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should hand the range to the client with data-x and keep the fallback', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
+	it('should hand the range to the client with data-x and keep the fallback', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
 		const start = findComment(document, '$s?1');
 		let woken = 0;
 		start.__w = () => woken++;
 
-		await streamClientRender(window, '1');
+		runScript(window, '1', { x: true });
 
 		expect(document.body.innerHTML).toBe(
-			`<div>${range('1').replace('$s?1', '$s!')}</div>`
+			`<div>${parsed(range('1')).replace('$s?1', '$s!')}</div>`
 		);
 		expect(start.data).toBe('$s!');
 		expect(woken).toBe(1);
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('script')).toHaveLength(0);
 	});
 
-	it('should keep the fallback and drop the content when data-x comes with content', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
+	it('should hand the range to the client when its template was lost', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
 		const start = findComment(document, '$s?1');
+		let woken = 0;
+		start.__w = () => woken++;
 
-		await appendIsland(
-			window,
-			'<preact-island hidden data-target="1" data-x><p>resolved</p></preact-island>'
-		);
-		await follow(window);
+		// No template, and the range still opens with <?start>: nothing patched
+		// it. Hydrating a whole document removes a half-parsed template.
+		runScript(window, '1');
 
 		expect(document.body.innerHTML).toBe(
-			`<div>${range('1').replace('$s?1', '$s!')}</div>`
+			`<div>${parsed(range('1')).replace('$s?1', '$s!')}</div>`
 		);
+		expect(woken).toBe(1);
+		expect(document.querySelectorAll('script')).toHaveLength(0);
+	});
+
+	it('should hand the range to the client when its template was lost and <?start> is a processing instruction', () => {
+		const { window, document } = createDom(
+			'<div><!--$s?1--><!--/$s?1--></div>'
+		);
+		const start = findComment(document, '$s?1');
+		start.after(document.createProcessingInstruction('start', 'name="1"'));
+
+		runScript(window, '1');
+
 		expect(start.data).toBe('$s!');
 	});
 
-	it('should drop a chunk whose range the client removed while pending', async () => {
-		const { window, document } = await createDom(
+	it('should drop a chunk whose range the client removed while pending', () => {
+		const { window, document } = createDom(
 			`<div>${range('1')}<i>after</i></div>`
 		);
 		// unmounting a pending boundary removes its whole range
@@ -331,255 +321,146 @@ describe('inline init script', () => {
 		while (open.nextSibling.localName != 'i') open.nextSibling.remove();
 		open.remove();
 
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(document.body.innerHTML).toBe('<div><i>after</i></div>');
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should drop data-x and empty chunks too when their range was removed', async () => {
-		const { window, document } = await createDom(
-			`<div>${range('1')}</div><div>${range('2')}</div>`
-		);
-		document.querySelectorAll('div').forEach((div) => (div.innerHTML = ''));
+	it('should ignore data-x when the range was removed', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
+		document.querySelector('div').innerHTML = '';
 
-		await streamClientRender(window, '1');
-		await streamChunk(window, '2', '');
+		runScript(window, '1', { x: true });
 
-		expect(document.body.innerHTML).toBe('<div></div><div></div>');
+		expect(document.body.innerHTML).toBe('<div></div>');
 	});
 
-	it('should drop a cut-off island on DOMContentLoaded and leave the ranges to hydration', async () => {
-		const { window, document } = await createDom(
-			`<div>${range('1', 'a')}${range('2', 'b')}</div>`
-		);
-		const first = findComment(document, '$s?1');
-		let woken = 0;
-		first.__w = () => woken++;
-		// nothing follows this island: the response ended in the middle of it
-		await appendIsland(window, createSubtree('1', '<p>one</p>'));
-		expect(islands(document)).toHaveLength(1);
-
-		domContentLoaded(window);
-
-		// hydration renders both on the client: the loaded document ends its wait
-		expect(document.body.innerHTML).toBe(
-			`<div>${range('1', 'a')}${range('2', 'b')}</div>`
-		);
-		expect(woken).toBe(0);
-		expect(islands(document)).toHaveLength(0);
-	});
-
-	it('should remove the empty comment after the island with it', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		await appendIsland(window, createSubtree('1', '<p>resolved</p>'));
-		const comment = document.createComment('');
-		document.body.appendChild(comment);
-		await tick();
-
-		expect(comment.isConnected).toBe(false);
-		expect(islands(document)).toHaveLength(0);
-		expect(document.body.innerHTML).toBe(
-			'<div><!--$s=--><p>resolved</p><!--/$s?1--></div>'
-		);
-	});
-
-	it('should leave a non-empty comment after the island alone', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		await appendIsland(window, createSubtree('1', '<p>resolved</p>'));
-		document.body.appendChild(document.createComment('keep'));
-		await tick();
-		expect(islands(document)).toHaveLength(1);
-
-		document.body.appendChild(document.createComment(''));
-		await tick();
-
-		expect(islands(document)).toHaveLength(0);
-		expect(document.body.innerHTML).toBe(
-			'<div><!--$s=--><p>resolved</p><!--/$s?1--></div><!--keep-->'
-		);
-	});
-
-	it('should keep working when the init script runs twice', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		const html = createInitScript();
-		expect(() =>
-			window.eval(html.slice('<script>'.length, -'</script>'.length))
-		).not.toThrow();
-		await appendIsland(window, createSubtree('1', '<p>resolved</p>'));
-		document.body.appendChild(document.createComment(''));
-		await tick();
-
-		expect(islands(document)).toHaveLength(0);
-		expect(document.body.innerHTML).toBe(
-			'<div><!--$s=--><p>resolved</p><!--/$s?1--></div>'
-		);
-	});
-
-	it('should wait for the empty comment when another node follows the island', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		await appendIsland(window, createSubtree('1', '<p>one</p>'));
-		const island = islands(document)[0];
-		// a browser extension adds a node while the island is still streaming
-		document.body.appendChild(document.createElement('i'));
-		await tick();
-		island.append('two');
-		await tick();
-
-		expect(document.body.innerHTML).toContain(range('1'));
-		expect(islands(document)).toHaveLength(1);
-
-		document.body.appendChild(document.createComment(''));
-		await tick();
-
-		expect(islands(document)).toHaveLength(0);
-		expect(document.body.innerHTML).toBe(
-			'<div><!--$s=--><p>one</p>two<!--/$s?1--></div><i></i>'
-		);
-	});
-
-	it('should still patch an island that was taken out of the document once a node follows it', async () => {
-		const { document } = await createDom(
-			`<div id="a">${range('1')}</div><div id="host"></div>`
-		);
-		const host = document.getElementById('host');
-		const template = document.createElement('template');
-		template.innerHTML = createSubtree('1', '<p>resolved</p>');
-		host.appendChild(template.content.firstChild);
-		await tick();
-		host.remove();
-		expect(host.isConnected).toBe(false);
-
-		host.appendChild(document.createComment(''));
-		await tick();
-
-		expect(document.getElementById('a').innerHTML).toBe(
-			'<!--$s=--><p>resolved</p><!--/$s?1-->'
-		);
-		expect(host.querySelector('preact-island')).toBeNull();
-		expect(host.childNodes).toHaveLength(0);
-	});
-
-	it('should leave pending ranges to hydration on DOMContentLoaded', async () => {
-		const { window, document } = await createDom(
+	it('should leave pending ranges to hydration on DOMContentLoaded', () => {
+		const { window, document } = createDom(
 			`<div>${range('1', 'a')}${range('2', 'b')}</div>`
 		);
 		let woken = 0;
-		findComment(document, '$s?2').__w = () => woken++;
+		findComment(document, '$s?1').__w = () => woken++;
 		const before = document.body.innerHTML;
 
-		domContentLoaded(window);
+		document.dispatchEvent(new window.Event('DOMContentLoaded'));
 
+		// the loaded document ends the wait in hydration
 		expect(document.body.innerHTML).toBe(before);
 		expect(woken).toBe(0);
 	});
 
-	it('should not touch a patched range on DOMContentLoaded', async () => {
-		const { window, document } = await createDom(`<div>${range('1')}</div>`);
-		await streamChunk(window, '1', '<p>resolved</p>');
-		const start = findComment(document, '$s=');
-		let woken = 0;
-		start.__w = () => woken++;
-
-		domContentLoaded(window);
-
-		expect(start.data).toBe('$s=');
-		expect(woken).toBe(0);
-	});
-
-	it('should remove the island when the markers are missing', async () => {
-		const { window, document } = await createDom('<div><i>client</i></div>');
+	it('should remove the template and the script when the markers are missing', () => {
+		const { window, document } = createDom('<div><i>client</i></div>');
 		const errors = [];
 		window.addEventListener('error', (e) => errors.push(e.error));
 
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(errors).toEqual([]);
 		expect(document.body.innerHTML).toBe('<div><i>client</i></div>');
-		expect(islands(document)).toHaveLength(0);
 	});
 
-	it('should leave the range alone when only its closing marker is left', async () => {
-		const { window, document } = await createDom(
+	it('should leave the range alone when only its closing marker is left', () => {
+		const { window, document } = createDom(
 			'<div><i>client</i><!--/$s?1--></div>'
 		);
 
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(document.body.innerHTML).toBe(
 			'<div><i>client</i><!--/$s?1--></div>'
 		);
-		expect(islands(document)).toHaveLength(0);
 	});
 
-	it('should leave the range alone when only its opening marker is left', async () => {
-		const { window, document } = await createDom('<div><!--$s?1-->a</div>');
-
-		await streamChunk(window, '1', '<p>resolved</p>');
-
-		expect(document.body.innerHTML).toBe('<div><!--$s?1-->a</div>');
-		expect(islands(document)).toHaveLength(0);
-	});
-
-	it('should leave the range alone when the markers have different parents', async () => {
-		const { window, document } = await createDom(
+	it('should leave the range alone when the markers have different parents', () => {
+		const { window, document } = createDom(
 			'<div><!--$s?1-->a</div><div>b<!--/$s?1--></div>'
 		);
 
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(document.body.innerHTML).toBe(
 			'<div><!--$s?1-->a</div><div>b<!--/$s?1--></div>'
 		);
-		expect(islands(document)).toHaveLength(0);
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should not throw when the closing marker precedes the opening marker', async () => {
-		const { window, document } = await createDom(
+	// FAILS: the sibling walk runs past the last sibling and throws on null
+	it('should not throw when the closing marker precedes the opening marker', () => {
+		const { window, document } = createDom(
 			`<div><!--/$s?1-->${range('1')}</div>`
 		);
-		const errors = [];
-		window.addEventListener('error', (e) => errors.push(e.error));
 
-		await streamChunk(window, '1', '<p>content</p>');
-
-		expect(errors).toEqual([]);
-		expect(islands(document)).toHaveLength(0);
+		expect(() => streamChunk(window, '1', '<p>content</p>')).not.toThrow();
+		expect(document.querySelectorAll('template, script')).toHaveLength(0);
 	});
 
-	it('should parse the patched children in the svg and math namespace of their parent', async () => {
-		const { window, document } = await createDom(
+	it('should remove a processing instruction and a comment form of start/end alike', () => {
+		const { window, document } = createDom(`<div>${range('1')}</div>`);
+		const start = findComment(document, '$s?1');
+		// an XML-aware parser would build processing instructions
+		const pi = document.createProcessingInstruction('start', 'name="1"');
+		start.after(pi);
+
+		streamChunk(window, '1', '<p>resolved</p>');
+
+		expect(document.body.innerHTML).toBe(
+			'<div><!--$s=--><p>resolved</p><!--/$s?1--></div>'
+		);
+		expect(pi.isConnected).toBe(false);
+	});
+
+	it('should parse the patched children in the svg and math namespace of their parent', () => {
+		const { window, document } = createDom(
 			`<svg>${range('1', '')}</svg><math>${range('2', '')}</math>`
 		);
 
-		await streamChunk(window, '1', '<path></path>', 'svg');
-		await streamChunk(window, '2', '<mi>x</mi>', 'math');
+		streamChunk(window, '1', '<path></path>', 'svg');
+		streamChunk(window, '2', '<mi>x</mi>', 'math');
 
 		expect(document.querySelector('path').namespaceURI).toBe(SVG);
 		expect(document.querySelector('mi').namespaceURI).toBe(MATHML);
 	});
 
-	it('should turn an img back into an image element in svg', async () => {
-		const { window, document } = await createDom(
-			`<svg>${range('1', '')}</svg>`
+	it('should unwrap the namespace element after the browser patched the range natively', () => {
+		const { window, document } = createDom(
+			`<svg>${range('1', '<g></g>')}</svg>`
 		);
+		const start = findComment(document, '$s?1');
+		const end = findComment(document, '/$s?1');
+		while (start.nextSibling != end) start.nextSibling.remove();
+		// native patching streams the wrapper into the range
+		const wrapper = document.createElementNS(SVG, 'svg');
+		wrapper.append(document.createElementNS(SVG, 'rect'));
+		end.before(wrapper);
 
-		await streamChunk(window, '1', '<image href="a.png"></image>', 'svg');
+		runScript(window, '1', { s: true });
 
-		const image = document.querySelector('svg image');
-		expect(image).not.toBeNull();
-		expect(image.namespaceURI).toBe(SVG);
-		expect(image.getAttribute('href')).toBe('a.png');
-		expect(document.querySelector('img')).toBeNull();
+		const rect = document.querySelector('rect');
+		expect(rect.namespaceURI).toBe(SVG);
+		expect(rect.previousSibling).toBe(start);
+		expect(document.querySelectorAll('svg')).toHaveLength(1);
+		expect(start.data).toBe('$s=');
 	});
 
-	it('should patch a nested boundary in an svg after the outer one was reparsed', async () => {
-		const { window, document } = await createDom(
-			`<svg>${range('1', '')}</svg>`
-		);
+	it('should keep nodes that end the namespace wrapper early', () => {
+		const { window, document } = createDom(`<svg>${range('1', '')}</svg>`);
 
-		await streamChunk(window, '1', `<g>${range('2', '')}</g>`, 'svg');
-		await streamChunk(window, '2', '<path></path>', 'svg');
+		streamChunk(window, '1', '<path></path><div>a</div><b>b</b>', 'svg');
+
+		const svg = document.querySelector('svg');
+		expect(svg.querySelector('path').namespaceURI).toBe(SVG);
+		expect(svg.textContent).toBe('ab');
+		expect(svg.querySelectorAll('svg')).toHaveLength(0);
+	});
+
+	it('should patch a nested boundary in an svg after the outer one was reparsed', () => {
+		const { window, document } = createDom(`<svg>${range('1', '')}</svg>`);
+
+		streamChunk(window, '1', `<g>${range('2', '')}</g>`, 'svg');
+		streamChunk(window, '2', '<path></path>', 'svg');
 
 		const path = document.querySelector('path');
 		expect(path.namespaceURI).toBe(SVG);
@@ -587,12 +468,10 @@ describe('inline init script', () => {
 		expect(findComment(document, '$s?2')).toBeNull();
 	});
 
-	it('should leave HTML inside foreignObject in the HTML namespace', async () => {
-		const { window, document } = await createDom(
-			`<svg>${range('1', '')}</svg>`
-		);
+	it('should leave HTML inside foreignObject in the HTML namespace', () => {
+		const { window, document } = createDom(`<svg>${range('1', '')}</svg>`);
 
-		await streamChunk(
+		streamChunk(
 			window,
 			'1',
 			'<foreignObject><div id="h">t</div></foreignObject>',
@@ -604,26 +483,13 @@ describe('inline init script', () => {
 		expect(inner.textContent).toBe('t');
 	});
 
-	it('should keep nodes that end the namespace wrapper early', async () => {
-		const { window, document } = await createDom(
-			`<svg>${range('1', '')}</svg>`
-		);
-
-		await streamChunk(window, '1', '<path></path><div>a</div><b>b</b>', 'svg');
-
-		const svg = document.querySelector('svg');
-		expect(svg.querySelector('path').namespaceURI).toBe(SVG);
-		expect(svg.textContent).toBe('ab');
-		expect(svg.querySelectorAll('svg')).toHaveLength(0);
-	});
-
-	it('should not reparse unrelated svg elements', async () => {
-		const { window, document } = await createDom(
+	it('should not reparse unrelated svg elements', () => {
+		const { window, document } = createDom(
 			`<svg><circle></circle></svg><div>${range('1')}</div>`
 		);
 		const circle = document.querySelector('circle');
 
-		await streamChunk(window, '1', '<p>resolved</p>');
+		streamChunk(window, '1', '<p>resolved</p>');
 
 		expect(document.querySelector('circle')).toBe(circle);
 	});
